@@ -1,4 +1,3 @@
-import os
 import uuid
 
 from django.contrib.auth.models import AbstractUser
@@ -34,7 +33,8 @@ class Content(models.Model):
     name = models.CharField(max_length=1024)
     file = models.FileField(
         upload_to="content_files/", blank=True, null=True
-    )  # Stores HTML/files
+    )  # Legacy nullable field; node HTML is stored in html_content
+    html_content = models.TextField(blank=True, default="")
     parent = models.ForeignKey(
         "self", on_delete=models.CASCADE, null=True, blank=True, related_name="children"
     )  # Recursive relationship for tree structure
@@ -49,28 +49,14 @@ class Content(models.Model):
     timestamp = models.DateTimeField(auto_now_add=True)  # Auto-set on creation
 
     def save(self, *args, **kwargs):
-        # Check if this is an update to an existing instance
-        if self.pk:
-            try:
-                # Get the old instance from the database
-                old_instance = Content.objects.get(pk=self.pk)
-                # Check if the file has been changed and an old file exists
-                if old_instance.file and old_instance.file != self.file:
-                    # Delete the old file from storage
-                    old_instance.file.delete(save=False)
-            except Content.DoesNotExist:
-                # This can happen in rare edge cases; safe to ignore
-                pass
-        # Call the original save method
         super().save(*args, **kwargs)
 
     def delete(self, *args, **kwargs):
-        # Check if there is a file associated with this object
         if self.file:
-            # If so, delete the file from the filesystem
-            if os.path.isfile(self.file.path):
-                os.remove(self.file.path)
-        # Call the superclass's delete method to remove the database record
+            try:
+                self.file.delete(save=False)
+            except (FileNotFoundError, OSError, NotImplementedError, ValueError):
+                pass
         super().delete(*args, **kwargs)
 
     def get_descendants(self, include_self=False):
@@ -87,25 +73,26 @@ class Content(models.Model):
 
     def get_aggregated_content(self, include_children: bool = False) -> str:
         """
-        Reads and concatenates the file content for this node and, optionally, its descendants.
+        Reads and concatenates the HTML content for this node and, optionally, its descendants.
         """
-        nodes_to_process = []
         if include_children:
-            # Get the node itself and all its children in the correct order
             nodes_to_process = self.get_descendants(include_self=True)
         else:
             nodes_to_process = [self]
 
-        aggregated_html = ""
+        aggregated_parts = []
         for node in nodes_to_process:
-            if node.file and hasattr(node.file, "path"):
+            html = node.html_content or ""
+            if not html and node.file:
                 try:
-                    with open(node.file.path, "r", encoding="utf-8") as f:
-                        aggregated_html += f.read() + "\n"
-                except FileNotFoundError:
-                    # Handle case where file is missing from storage
-                    pass
-        return aggregated_html
+                    with node.file.open("r") as f:
+                        raw = f.read()
+                    html = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+                except (FileNotFoundError, OSError, NotImplementedError, ValueError):
+                    html = ""
+            if html:
+                aggregated_parts.append(html + "\n")
+        return "".join(aggregated_parts)
 
     def __str__(self):
         return self.name
@@ -161,8 +148,11 @@ class Attachment(models.Model):
 
     def delete(self, *args, **kwargs):
         """Deletes the file from storage when the model instance is deleted."""
-        if self.file and os.path.isfile(self.file.path):
-            os.remove(self.file.path)
+        if self.file:
+            try:
+                self.file.delete(save=False)
+            except (FileNotFoundError, OSError, NotImplementedError, ValueError):
+                pass
         super().delete(*args, **kwargs)
 
     def __str__(self):

@@ -60,9 +60,8 @@ def index(request):
 
 
 def entry(request, title):
-    
     # Capitalize the title (because the entries files names are capitalized)
-    if not title[0].isupper():
+    if title and not title[0].isupper():
         title = title.capitalize()
     
     # Get entry from .md files
@@ -85,7 +84,7 @@ def search(request):
     # Check if method is POST
     if request.method == "POST":
         # Get query from the submitted form
-        query = request.POST['q']
+        query = request.POST.get('q', '')
         
         # Ensure query exist
         if not query:
@@ -174,7 +173,7 @@ def newPage(request):
 
         else:
             # If the form is invalid, re-render the page with existing information.
-            return render(request, "wiki/newPage.html", {
+            return render(request, "encyclopedia/newPage.html", {
                 "NewPageForm": form
             })
     
@@ -189,7 +188,7 @@ def editPage(request):
     # Check if method is POST
     if request.method == "POST":
         # Get the title from the submitted form
-        title = request.POST['title']
+        title = request.POST.get('title', '')
         
         # Ensure title exist
         if not title:
@@ -237,8 +236,8 @@ def saveEditedPage(request):
 
         else:
             # If the form is invalid, re-render the page with existing information.
-            return render(request, "wiki/editPage.html", {
-                "title": title,
+            return render(request, "encyclopedia/editPage.html", {
+                "title": request.POST.get("title", ""),
                 "Form": form
             })
     
@@ -247,17 +246,19 @@ def saveEditedPage(request):
 
 
 def randomPage(request):
-    # Get all entries titles from .md files
+    # Get all entries titles from database
     entriesTitles = util.list_entries()
+    if not entriesTitles:
+        return HttpResponseRedirect(reverse("wiki:index"))
 
     # Choose random entry's title from entries list
     randomEntryTitle = random.choice(entriesTitles)
     
-    # Get random entry from .md files
+    # Get random entry from database
     randomEntry = util.get_entry(randomEntryTitle)
     
     # Convert Markdown content to HTML
-    randomEntryHTML = markdown2.markdown(randomEntry)
+    randomEntryHTML = markdown2.markdown(randomEntry or "")
     
     # Render requested page
     return render(request, "encyclopedia/entry.html", {

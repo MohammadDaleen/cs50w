@@ -6,8 +6,8 @@ import BatchRequest, { HTTPMethod } from "./BatchRequest";
 
 export default class CdsService {
   public static readonly serviceName = "CdsService";
-  public readonly ClientUrl: string = "http://localhost:8000";
-  private readonly apiUrl: string = "http://localhost:8000/api";
+  public readonly ClientUrl: string = (import.meta.env.VITE_API_URL || "http://localhost:8000").replace(/\/+$/, "");
+  private readonly apiUrl: string = `${this.ClientUrl}/api`;
   private readonly apiRoute: string = "/api";
 
   public async Register(username: string, email: string, password: string): Promise<CdsResponse<User>> {
@@ -254,7 +254,7 @@ export default class CdsService {
       if (resourcesData.length === 0) return { data: {} };
       // Step 2: Create a promise to fetch the actual content (as a blob) for each resource.
       const contentPromises = resourcesData.map((res) =>
-        fetch(res.file_url, { headers: { Authorization: `Token ${token}` } }).then((response) => {
+        fetch(res.file_url).then((response) => {
           if (!response.ok) {
             // If a single resource fails, we still want to continue with the others.
             console.error(`Failed to fetch content for ${res.name}`);

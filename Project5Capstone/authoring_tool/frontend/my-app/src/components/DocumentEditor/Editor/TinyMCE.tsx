@@ -143,7 +143,7 @@ export const TinyMCE = observer(() => {
         toolbar_mode: "sliding",
         contextmenu: "attachments math table link",
         skin: "oxide",
-        content_css: vm.CssResources.map((resource) => resource.blobUrl ?? resource.url),
+        content_css: vm.CssResources.map((resource) => resource.url ?? resource.blobUrl),
         content_css_cors: true,
         promotion: false,
         // This to hide additional empty audio player when playing audio in the editor

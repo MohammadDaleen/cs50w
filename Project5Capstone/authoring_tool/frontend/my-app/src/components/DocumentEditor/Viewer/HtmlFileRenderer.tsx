@@ -40,7 +40,7 @@ export const HtmlFileRenderer = observer(({ src }: { src: string }) => {
           // Ensure iframe head exists
           const iframeHead = iframeDocument.head || iframeDocument.createElement("head");
           // Append CSS resources
-          const cssResourcesUrls = vm.CssResources.map((resource) => resource.blobUrl ?? resource.url);
+          const cssResourcesUrls = vm.CssResources.map((resource) => resource.url ?? resource.blobUrl);
           if (cssResourcesUrls && cssResourcesUrls.length) {
             cssResourcesUrls.forEach((url) => {
               // Create a <link> tag for the CSS file

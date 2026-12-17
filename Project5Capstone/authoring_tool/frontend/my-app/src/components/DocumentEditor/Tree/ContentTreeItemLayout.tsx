@@ -1,5 +1,4 @@
 import {
-  Caption1Strong,
   makeStyles,
   shorthands,
   tokens,
@@ -34,9 +33,6 @@ const useStyles = makeStyles({
   selectedTreeItem: {
     backgroundColor: tokens.colorNeutralBackground5Pressed,
   },
-  referenceID: {
-    color: tokens.colorNeutralForeground3,
-  },
 });
 
 export const ContentTreeItemLayout = observer(({ content, aside }: { content: Content; aside?: Slot<"div"> }) => {
@@ -55,15 +51,7 @@ export const ContentTreeItemLayout = observer(({ content, aside }: { content: Co
         <EditContentTreeItem record={content} />
       ) : (
         // Display the record details
-        <>
-          {/* if the reference ID is used, display it */}
-          {vm.SubjectUseRefId && (
-            <div>
-              <Caption1Strong className={styles.referenceID}>{`${content.referenceID}`}</Caption1Strong>
-            </div>
-          )}
-          <ExpandableText text={content.name}></ExpandableText>
-        </>
+        <ExpandableText text={content.name}></ExpandableText>
       )}
     </TreeItemLayout>
   );

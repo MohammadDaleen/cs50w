@@ -9,7 +9,7 @@ from django.db import transaction
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
 from django.test import RequestFactory
-from django.urls import resolve
+from django.urls import Resolver404, resolve
 from rest_framework import status
 from rest_framework.authtoken.models import Token
 from rest_framework.decorators import api_view, permission_classes
@@ -186,7 +186,9 @@ def document_content_tree(request: Request, doc_id: uuid.UUID) -> Response:
     content_tree = root_content.get_descendants(include_self=True)
 
     # Serialize the tree structure
-    serializer = ContentTreeSerializer(content_tree, many=True)
+    serializer = ContentTreeSerializer(
+        content_tree, many=True, context={"request": request}
+    )
     return Response(serializer.data)
 
 
@@ -203,7 +205,9 @@ def content_node(request: Request) -> Response:
 
     elif request.method == "GET":
         content_nodes = Content.objects.filter(author=request.user)
-        serializer = ContentSerializer(content_nodes, many=True)
+        serializer = ContentSerializer(
+            content_nodes, many=True, context={"request": request}
+        )
         return Response(serializer.data)
 
 
@@ -214,7 +218,9 @@ def content_node_detail(request: Request, content_id: uuid.UUID) -> Response:
     content_node = get_object_or_404(Content, id=content_id, author=request.user)
 
     if request.method == "PATCH":
-        serializer = ContentSerializer(content_node, data=request.data, partial=True)
+        serializer = ContentSerializer(
+            content_node, data=request.data, partial=True, context={"request": request}
+        )
         if serializer.is_valid():
             serializer.save()
             return Response(serializer.data)
@@ -246,13 +252,14 @@ def _parse_http_request(request_str: str) -> tuple[str, str, dict, bytes]:
     method, path, _ = request_line.split(" ", 2)
 
     headers = {}
-    body_start_index = 1
+    body_start_index = len(lines)
     for i, line in enumerate(lines[1:], 1):
         if not line:
             body_start_index = i + 1
             break
-        key, value = line.split(": ", 1)
-        headers[key] = value
+        if ": " in line:
+            key, value = line.split(": ", 1)
+            headers[key] = value
 
     body = "\r\n".join(lines[body_start_index:]).encode("utf-8")
     return method, path, headers, body
@@ -307,7 +314,7 @@ def batch(request: Request) -> HttpResponse:
 
     from django.http import HttpResponse
     from django.test import RequestFactory
-    from django.urls import resolve
+    from django.urls import Resolver404, resolve
 
     # Use an existing module-level RequestFactory if present, otherwise create one.
     rf = globals().get("rf") or RequestFactory()
@@ -356,117 +363,159 @@ def batch(request: Request) -> HttpResponse:
                 allowed[k] = src_meta[k]
         return allowed
 
-    # Iterate over leaf parts in the parsed MIME message
-    for part in mime_msg.walk():
-        # Skip multipart container nodes; we handle content parts only
-        if part.get_content_maintype() == "multipart":
-            continue
+    def build_sub_request(method: str, path: str, headers: dict, body: bytes):
+        sub_content_type = headers.get("Content-Type", "application/json")
+        data_arg = body
+        if (
+            isinstance(body, (bytes, bytearray))
+            and "application/json" in sub_content_type
+        ):
+            try:
+                data_arg = body.decode("utf-8")
+            except Exception:
+                data_arg = body
 
-        # --- CHANGESSET (transactional group) ---
+        sub_request = rf.generic(
+            method, path, data=data_arg, content_type=sub_content_type
+        )
+        sub_request.user = getattr(request, "user", None)
+        sub_request.META.update(forward_request_meta(getattr(request, "META", {})))
+        if sub_content_type:
+            sub_request.META["CONTENT_TYPE"] = sub_content_type
+        try:
+            sub_request.META["CONTENT_LENGTH"] = str(
+                len(body) if body is not None else 0
+            )
+        except Exception:
+            pass
+        return sub_request
+
+    # Iterate over direct child parts of the batch payload so multipart/mixed
+    # changesets are handled transactionally rather than flattened by walk().
+    top_level_parts = mime_msg.get_payload() if mime_msg.is_multipart() else [mime_msg]
+    for part in top_level_parts:
+        # --- CHANGESET (transactional group) ---
         if part.get_content_type() == "multipart/mixed":
-            changeset_boundary = part.get_boundary() or f"changeset_{uuid.uuid4().hex}"
+            changeset_response_boundary = f"changesetresponse_{uuid.uuid4().hex}"
             changeset_responses: list[str] = []
             changeset_failed = False
             changeset_failure_detail = None
+            cascaded_deleted_ids: set[str] = set()
 
-            # The changeset payload is a list of application/http parts
-            for subpart in part.get_payload():
-                if subpart.get_content_type() != "application/http":
-                    # Skip unknown parts (robustness)
-                    continue
+            with transaction.atomic():
+                for subpart in part.get_payload() or []:
+                    if subpart.get_content_type() != "application/http":
+                        continue
 
-                # Parse the raw HTTP text of the sub-request into its components.
-                http_request_str = subpart.get_payload(decode=True).decode("utf-8")
-                method, path, headers, body = _parse_http_request(http_request_str)
+                    subpart_content_id = subpart.get("Content-ID", "")
+                    http_request_str = subpart.get_payload(decode=True).decode("utf-8")
+                    method, path, headers, body = _parse_http_request(http_request_str)
+                    path_only = path.split("?", 1)[0]
 
-                # Resolve the path to a view callable and its args/kwargs
-                resolver_match = resolve(path)
-                view_func = resolver_match.func
-
-                # Determine the sub-request content-type from the sub-request headers
-                sub_content_type = headers.get("Content-Type", "application/json")
-                # Decide whether to pass text (for JSON) or raw bytes (for multipart/form-data, files)
-                data_arg = body
-                if (
-                    isinstance(body, (bytes, bytearray))
-                    and "application/json" in sub_content_type
-                ):
                     try:
-                        data_arg = body.decode("utf-8")
-                    except Exception:
-                        # Fall back to bytes if decode fails
-                        data_arg = body
-
-                # Construct the WSGIRequest for the sub-request using RequestFactory.
-                # Do NOT blindly copy outer request CONTENT_TYPE/CONTENT_LENGTH.
-                sub_request = rf.generic(
-                    method, path, data=data_arg, content_type=sub_content_type
-                )
-
-                # Preserve authentication and forward safe headers only
-                sub_request.user = getattr(request, "user", None)
-                forwarded_meta = forward_request_meta(getattr(request, "META", {}))
-                # apply forwarded HTTP_* and server entries
-                sub_request.META.update(forwarded_meta)
-
-                # Explicitly set CONTENT_TYPE and CONTENT_LENGTH based on the sub-request's headers/body.
-                # This prevents the sub-request from inheriting the *batch* content-type.
-                if sub_content_type:
-                    sub_request.META["CONTENT_TYPE"] = sub_content_type
-                try:
-                    sub_request.META["CONTENT_LENGTH"] = str(
-                        len(body) if body is not None else 0
-                    )
-                except Exception:
-                    # If length calculation fails, do not set CONTENT_LENGTH
-                    pass
-
-                # Execute the resolved view and capture/format the response.
-                try:
-                    view_response = view_func(
-                        sub_request, *resolver_match.args, **resolver_match.kwargs
-                    )
-                except Exception as exc:
-                    # Any exception inside a changeset causes the whole changeset to fail.
-                    changeset_failed = True
-                    changeset_failure_detail = (
-                        f"Exception executing sub-request {method} {path}: {exc}"
-                    )
-                    break
-
-                # Format the sub-response into a raw HTTP string suitable for embedding.
-                try:
-                    formatted = _format_http_response(view_response)
-                except Exception as exc:
-                    changeset_failed = True
-                    changeset_failure_detail = (
-                        f"Failed formatting sub-response for {method} {path}: {exc}"
-                    )
-                    break
-
-                # If a sub-response indicates a client/server error, consider the changeset failed.
-                status_code = getattr(view_response, "status_code", 200)
-                if status_code >= 400:
-                    changeset_failed = True
-                    # try to get a helpful body text
-                    try:
-                        body_text = (
-                            view_response.content.decode("utf-8")
-                            if hasattr(view_response, "content")
-                            else str(view_response)
+                        resolver_match = resolve(path_only)
+                    except Resolver404:
+                        changeset_failed = True
+                        changeset_failure_detail = (
+                            f"Sub-request returned status 404: Could not resolve {path_only}"
                         )
-                    except Exception:
-                        body_text = repr(view_response)
-                    changeset_failure_detail = (
-                        f"Sub-request returned status {status_code}: {body_text}"
+                        break
+
+                    view_func = resolver_match.func
+
+                    # Handle cascading DELETEs inside the same changeset: if an ancestor
+                    # deleted earlier in this changeset already cascade-deleted this node,
+                    # synthesize a 204 response instead of failing with 404.
+                    is_content_delete = (
+                        method.upper() == "DELETE"
+                        and view_func is content_node_detail
+                        and "content_id" in resolver_match.kwargs
                     )
-                    break
+                    target_content_id = (
+                        str(resolver_match.kwargs["content_id"])
+                        if is_content_delete
+                        else None
+                    )
 
-                changeset_responses.append(formatted)
+                    if is_content_delete and target_content_id in cascaded_deleted_ids:
+                        view_response = Response(
+                            {"message": "Content node deleted successfully"},
+                            status=status.HTTP_204_NO_CONTENT,
+                        )
+                    else:
+                        pending_cascade_ids: set[str] = set()
+                        if is_content_delete:
+                            target_node = Content.objects.filter(
+                                id=target_content_id, author=request.user
+                            ).first()
+                            if target_node is not None:
+                                pending_cascade_ids = {
+                                    str(node.id)
+                                    for node in target_node.get_descendants(
+                                        include_self=True
+                                    )
+                                }
 
-            # Build response for this changeset part
+                        sub_request = build_sub_request(method, path, headers, body)
+                        try:
+                            view_response = view_func(
+                                sub_request,
+                                *resolver_match.args,
+                                **resolver_match.kwargs,
+                            )
+                        except Exception as exc:
+                            changeset_failed = True
+                            changeset_failure_detail = (
+                                f"Exception executing sub-request {method} {path}: {exc}"
+                            )
+                            break
+
+                        if (
+                            is_content_delete
+                            and getattr(view_response, "status_code", 200) < 400
+                        ):
+                            cascaded_deleted_ids.update(pending_cascade_ids)
+
+                    try:
+                        formatted = _format_http_response(view_response)
+                    except Exception as exc:
+                        changeset_failed = True
+                        changeset_failure_detail = (
+                            f"Failed formatting sub-response for {method} {path}: {exc}"
+                        )
+                        break
+
+                    status_code = getattr(view_response, "status_code", 200)
+                    if status_code >= 400:
+                        changeset_failed = True
+                        try:
+                            body_text = (
+                                view_response.content.decode("utf-8")
+                                if hasattr(view_response, "content")
+                                else str(view_response)
+                            )
+                        except Exception:
+                            body_text = repr(view_response)
+                        changeset_failure_detail = (
+                            f"Sub-request returned status {status_code}: {body_text}"
+                        )
+                        break
+
+                    sub_block = f"--{changeset_response_boundary}\r\n"
+                    sub_block += "Content-Type: application/http\r\n"
+                    sub_block += "Content-Transfer-Encoding: binary\r\n"
+                    if subpart_content_id:
+                        sub_block += f"Content-ID: {subpart_content_id}\r\n"
+                    sub_block += "\r\n"
+                    sub_block += formatted
+                    if not sub_block.endswith("\r\n"):
+                        sub_block += "\r\n"
+                    changeset_responses.append(sub_block)
+
+                if changeset_failed:
+                    transaction.set_rollback(True)
+
             if changeset_failed:
-                # Create a single JSON failure response inside the changeset
                 err_obj = {
                     "error": "Changeset failed",
                     "detail": changeset_failure_detail,
@@ -475,16 +524,18 @@ def batch(request: Request) -> HttpResponse:
                     json.dumps(err_obj), content_type="application/json", status=400
                 )
                 response_block = f"--{response_boundary}\r\n"
-                response_block += f"Content-Type: multipart/mixed; boundary={changeset_boundary}\r\n\r\n"
+                response_block += f"Content-Type: multipart/mixed; boundary={changeset_response_boundary}\r\n\r\n"
+                response_block += f"--{changeset_response_boundary}\r\n"
+                response_block += "Content-Type: application/http\r\n"
+                response_block += "Content-Transfer-Encoding: binary\r\n\r\n"
                 response_block += _format_http_response(fail_resp)
-                response_block += f"\r\n--{changeset_boundary}--\r\n"
+                response_block += f"\r\n--{changeset_response_boundary}--\r\n"
                 response_parts.append(response_block)
             else:
-                # All sub-requests in the changeset succeeded; include all formatted sub-responses.
                 response_block = f"--{response_boundary}\r\n"
-                response_block += f"Content-Type: multipart/mixed; boundary={changeset_boundary}\r\n\r\n"
+                response_block += f"Content-Type: multipart/mixed; boundary={changeset_response_boundary}\r\n\r\n"
                 response_block += "".join(changeset_responses)
-                response_block += f"\r\n--{changeset_boundary}--\r\n"
+                response_block += f"--{changeset_response_boundary}--\r\n"
                 response_parts.append(response_block)
 
         # --- STANDALONE application/http part ---
@@ -492,50 +543,31 @@ def batch(request: Request) -> HttpResponse:
             content_id = part.get("Content-ID", "")
             http_request_str = part.get_payload(decode=True).decode("utf-8")
             method, path, headers, body = _parse_http_request(http_request_str)
+            path_only = path.split("?", 1)[0]
 
-            resolver_match = resolve(path)
-            view_func = resolver_match.func
-
-            # Determine sub-request content-type and data
-            sub_content_type = headers.get("Content-Type", "application/json")
-            data_arg = body
-            if (
-                isinstance(body, (bytes, bytearray))
-                and "application/json" in sub_content_type
-            ):
-                try:
-                    data_arg = body.decode("utf-8")
-                except Exception:
-                    data_arg = body
-
-            # Construct sub-request using RequestFactory and forward safe headers only
-            sub_request = rf.generic(
-                method, path, data=data_arg, content_type=sub_content_type
-            )
-            sub_request.user = getattr(request, "user", None)
-            forwarded_meta = forward_request_meta(getattr(request, "META", {}))
-            sub_request.META.update(forwarded_meta)
-            if sub_content_type:
-                sub_request.META["CONTENT_TYPE"] = sub_content_type
             try:
-                sub_request.META["CONTENT_LENGTH"] = str(
-                    len(body) if body is not None else 0
-                )
-            except Exception:
-                pass
-
-            # Execute the view. Convert exceptions into a 500-like response for the batch part.
-            try:
-                view_response = view_func(
-                    sub_request, *resolver_match.args, **resolver_match.kwargs
-                )
-            except Exception as exc:
-                err_body = {"error": "Sub-request exception", "detail": str(exc)}
+                resolver_match = resolve(path_only)
+            except Resolver404:
+                err_body = {
+                    "error": "Not found",
+                    "detail": f"Could not resolve path: {path_only}",
+                }
                 view_response = HttpResponse(
-                    json.dumps(err_body), content_type="application/json", status=500
+                    json.dumps(err_body), content_type="application/json", status=404
                 )
+            else:
+                view_func = resolver_match.func
+                sub_request = build_sub_request(method, path, headers, body)
+                try:
+                    view_response = view_func(
+                        sub_request, *resolver_match.args, **resolver_match.kwargs
+                    )
+                except Exception as exc:
+                    err_body = {"error": "Sub-request exception", "detail": str(exc)}
+                    view_response = HttpResponse(
+                        json.dumps(err_body), content_type="application/json", status=500
+                    )
 
-            # Format and append the single application/http response block
             formatted = _format_http_response(view_response)
             response_block = f"--{response_boundary}\r\n"
             response_block += "Content-Type: application/http\r\n"
@@ -544,14 +576,15 @@ def batch(request: Request) -> HttpResponse:
                 response_block += f"Content-ID: {content_id}\r\n"
             response_block += "\r\n"
             response_block += formatted
+            if not response_block.endswith("\r\n"):
+                response_block += "\r\n"
             response_parts.append(response_block)
 
         else:
-            # Unknown part type: ignore it (or optionally return a 4xx error).
             continue
 
     # Finalize the multipart/mixed batch response body and return it
-    final_body = "".join(response_parts) + f"\r\n--{response_boundary}--\r\n"
+    final_body = "".join(response_parts) + f"--{response_boundary}--\r\n"
     return HttpResponse(
         final_body, content_type=f"multipart/mixed; boundary={response_boundary}"
     )
@@ -583,11 +616,12 @@ def content_file(request: Request, content_id: uuid.UUID) -> Response:
 
 def get_attachment_type(mime_type):
     """Determines the attachment type from the file's MIME type."""
-    if mime_type.startswith("image/"):
+    mime = (mime_type or "").lower()
+    if mime.startswith("image/"):
         return AttachmentType.IMAGE
-    if mime_type.startswith("video/"):
+    if mime.startswith("video/"):
         return AttachmentType.VIDEO
-    if mime_type.startswith("audio/"):
+    if mime.startswith("audio/"):
         return AttachmentType.AUDIO
     # Add other specific types as needed
     return AttachmentType.OTHER

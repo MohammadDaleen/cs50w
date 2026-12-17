@@ -420,6 +420,11 @@ export default class AuthoringToolVM {
       if (res.error) throw new Error(res.error.message);
       // check if the content is an HTML doc or just the body contents
       if (res.data && !res.data.startsWith("<!DOCTYPE html>") && !res.data.startsWith("<html>")) {
+        const pathBaseUrl = `${this.ClientUrl ?? ""}/static/authoring_tool/resources`;
+        const sanitizedBody = res.data.replace(
+          /<script\b[^>]*\bid=["']pathBase["'][^>]*>\s*<\/script>/gi,
+          `<script data-path-base="${pathBaseUrl}" id="pathBase" type="application/json"></script>`
+        );
         this.ChapterContentFiles = [
           `<!DOCTYPE html>`,
           `<html>`,
@@ -429,7 +434,7 @@ export default class AuthoringToolVM {
           `    <base href="${this.ClientUrl}/">`,
           `  </head>`,
           `  <body>`,
-          `    ${res.data}`,
+          `    ${sanitizedBody}`,
           `  </body>`,
           `</html>`,
         ].join("");
@@ -1690,9 +1695,10 @@ export default class AuthoringToolVM {
 
   public EnsureScript(htmlContent: string, to: Content): string {
     const $ = load(htmlContent);
-    // Ensure the script is added only once to the article of the tree level 1 node
+    // Ensure the script metadata tag is added only once to the article of the tree level 1 node
     if (to.level === 1 && !$("script#pathBase").length) {
-      const script = `<script data-path-base="../../js" id="pathBase" src="../../js/main.js"></script>`;
+      const pathBaseUrl = `${this.ClientUrl ?? ""}/static/authoring_tool/resources`;
+      const script = `<script data-path-base="${pathBaseUrl}" id="pathBase" type="application/json"></script>`;
       $("article").append(script);
     }
     // return the body content only, without the body tag

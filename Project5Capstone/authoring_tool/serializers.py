@@ -1,5 +1,6 @@
 # network/serializers.py
 from django.contrib.auth import get_user_model
+from django.templatetags.static import static
 from rest_framework import serializers
 from rest_framework.authtoken.models import Token
 
@@ -83,7 +84,8 @@ class DocSerializer(serializers.ModelSerializer):
             author=user,  # Set the author to the authenticated user
             level=0,  # Root node has level 0
             parent=None,  # Root node has no parent
-            file=None,  # Set to a default or leave blank
+            file=None,
+            html_content="",
         )
 
         # Update the Doc instance to link the root Content node
@@ -94,12 +96,18 @@ class DocSerializer(serializers.ModelSerializer):
 
 
 class ContentSerializer(serializers.ModelSerializer):
+    html_content = serializers.CharField(required=False, allow_blank=True)
+    file = serializers.FileField(
+        write_only=True, required=False, allow_null=True, allow_empty_file=True
+    )
+
     class Meta:
         model = Content
         fields = [
             "id",
             "name",
             "file",
+            "html_content",
             "parent",
             "order",
             "document",
@@ -109,9 +117,36 @@ class ContentSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ["author", "timestamp"]
 
+    @staticmethod
+    def _pop_file_into_html_content(validated_data):
+        uploaded_file = validated_data.pop("file", None)
+        if uploaded_file is not None and "html_content" not in validated_data:
+            if hasattr(uploaded_file, "seek"):
+                uploaded_file.seek(0)
+            raw = uploaded_file.read()
+            if isinstance(raw, (bytes, bytearray)):
+                try:
+                    validated_data["html_content"] = raw.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise serializers.ValidationError(
+                        {"file": "Uploaded HTML file must be valid UTF-8 text."}
+                    ) from exc
+            else:
+                validated_data["html_content"] = str(raw)
+        return validated_data
+
+    def create(self, validated_data):
+        self._pop_file_into_html_content(validated_data)
+        return super().create(validated_data)
+
+    def update(self, instance, validated_data):
+        self._pop_file_into_html_content(validated_data)
+        return super().update(instance, validated_data)
+
 
 class ContentTreeSerializer(serializers.ModelSerializer):
     children = serializers.SerializerMethodField()
+    file = serializers.SerializerMethodField()
 
     class Meta:
         model = Content
@@ -119,6 +154,7 @@ class ContentTreeSerializer(serializers.ModelSerializer):
             "id",
             "name",
             "file",
+            "html_content",
             "parent",
             "order",
             "document",
@@ -128,10 +164,13 @@ class ContentTreeSerializer(serializers.ModelSerializer):
             "children",
         ]
 
+    def get_file(self, obj):
+        return None
+
     def get_children(self, obj):
         # Recursively get children for tree structure
         children = obj.children.all().order_by("order")
-        return ContentTreeSerializer(children, many=True).data
+        return ContentTreeSerializer(children, many=True, context=self.context).data
 
 
 class ResourceSerializer(serializers.ModelSerializer):
@@ -151,10 +190,11 @@ class ResourceSerializer(serializers.ModelSerializer):
         ]
 
     def get_file_url(self, obj):
+        static_url = static(f"authoring_tool/resources/{obj.name}")
         request = self.context.get("request")
-        if obj.file and request:
-            return request.build_absolute_uri(obj.file.url)
-        return None
+        if request:
+            return request.build_absolute_uri(static_url)
+        return static_url
 
 
 class AttachmentSerializer(serializers.ModelSerializer):

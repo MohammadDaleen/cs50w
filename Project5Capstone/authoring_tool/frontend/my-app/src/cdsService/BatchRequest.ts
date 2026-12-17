@@ -172,8 +172,8 @@ export default class BatchRequest {
       // Check if this part contains a changeset
       if (trimmedPart.startsWith("Content-Type: multipart/mixed; boundary=")) {
         // Extract the changeset boundary
-        const changesetBoundaryMatch = trimmedPart.match(/boundary=changesetresponse_(.+)/);
-        const changesetBoundary = changesetBoundaryMatch ? changesetBoundaryMatch[1] : null;
+        const changesetBoundaryMatch = trimmedPart.match(/boundary=changesetresponse_([^\r\n;]+)/);
+        const changesetBoundary = changesetBoundaryMatch ? changesetBoundaryMatch[1].trim() : null;
 
         if (!changesetBoundary) {
           console.warn("Changeset boundary not found.");

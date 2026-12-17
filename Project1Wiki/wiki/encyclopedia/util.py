@@ -1,16 +1,11 @@
-import re
-
-from django.core.files.base import ContentFile
-from django.core.files.storage import default_storage
+from .models import Entry
 
 
 def list_entries():
     """
     Returns a list of all names of encyclopedia entries.
     """
-    _, filenames = default_storage.listdir("entries")
-    return list(sorted(re.sub(r"\.md$", "", filename)
-                for filename in filenames if filename.endswith(".md")))
+    return list(Entry.objects.order_by("title").values_list("title", flat=True))
 
 
 def save_entry(title, content):
@@ -19,10 +14,14 @@ def save_entry(title, content):
     content. If an existing entry with the same title already exists,
     it is replaced.
     """
-    filename = f"entries/{title}.md"
-    if default_storage.exists(filename):
-        default_storage.delete(filename)
-    default_storage.save(filename, ContentFile(content))
+    existing = Entry.objects.filter(title=title).first()
+    if existing is None:
+        existing = Entry.objects.filter(title__iexact=title).first()
+    canonical_title = existing.title if existing is not None else title
+    Entry.objects.update_or_create(
+        title=canonical_title,
+        defaults={"content": content},
+    )
 
 
 def get_entry(title):
@@ -30,8 +29,9 @@ def get_entry(title):
     Retrieves an encyclopedia entry by its title. If no such
     entry exists, the function returns None.
     """
-    try:
-        f = default_storage.open(f"entries/{title}.md")
-        return f.read().decode("utf-8")
-    except FileNotFoundError:
+    if not title:
         return None
+    entry = Entry.objects.filter(title=title).first()
+    if entry is None:
+        entry = Entry.objects.filter(title__iexact=title).first()
+    return entry.content if entry is not None else None
